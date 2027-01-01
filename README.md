@@ -2,6 +2,11 @@
 
 The `node_management_enroll` custom resource is designed to streamline the process of enrolling nodes into a Chef-360 platform. This resource automates the configuration and setup required to ensure nodes are properly registered and managed by the Chef platform's node management service.
 
+### Supported platforms and versions
+- Chef Infra Client 17.3 through 18.x
+- Habitat 1.6 and 2.x (auto-detected from the installed `hab`)
+- RHEL 8, 9, 10; Ubuntu 22.04, 24.04, 26.04; SLES 15.7, 16.0, 16.1; macOS 15, 26, 27; Windows Server 2019, 2022, 2025
+
 ### Enrollment and Enrollment Levels
 Enrollment is the process that enables Chef 360 to interact with and potentially manage your node. The enrollment status level determines the extent of management and control Chef 360 has over the node. This level indicates the type and degree of management capabilities available.
 
@@ -23,8 +28,12 @@ The `node_management_enroll` resource supports two levels of enrollment:
 | `hab_builder_url`  | URL for the Chef Habitat builder in your organization.                                                          | Valid URL                                             | `https://bldr.habitat.sh`      |
 | `working_dir_path` | Temporary working directory path where all required builds are downloaded. Specify a valid path based on the OS.| A valid directory with read and write permission.     | `/tmp`                         |
 | `root_ca`          | Root certificate used for SSL/TLS communication. Only required for secure env                                                                | A valid root certificate                              | None                           |
-| `ssl_verify_mode`  | Defines the SSL verification mode. Use `verify_none` for self-signed certificates and `verify_peer` for legitimate certificates requiring verification. | `:verify_none`, `:verify_peer` | `:verify_none` |
+| `ssl_verify_mode`  | SSL verification mode for the Chef 360 API calls. `verify_peer` now really verifies the server certificate against the system store, every `*.crt`/`*.pem` in chef-client's `trusted_certs_dir` (as chef-client does for its own HTTPS) and the `root_ca` property if set. `verify_none` skips verification. The 1.x default remains `:verify_none`. | `:verify_none`, `:verify_peer` | `:verify_none` |
 | `upgrade_skills`   | For partial enrollment. If true, checks for the latest skill version and installs it if found.                 | `'true'` or `'false'`                                 | `false`                        |
+| `hab_auth_token`   | Optional Habitat Builder auth token. Needed only to install `chef/*` (Habitat 2.x) and `core` `base*` packages from the public Builder (`https://bldr.habitat.sh`). Marked sensitive; passed as `HAB_AUTH_TOKEN` to the `hab` CLI installs only when `hab_builder_url` is the public Builder. On-prem/other builders never receive it, and the Supervisor never gets it. | String | None |
+| `agent_origin`     | Habitat origin of the node-management agent package.                                                            | String                                                | `AGENT_BLDR_ORIGIN` env var, else `chef-platform` |
+| `agent_channel`    | Habitat channel of the agent package.                                                                           | String                                                | `AGENT_BLDR_CHANNEL` env var, else `stable` |
+| `upgrade_supervisor` | Upgrade the Habitat Supervisor when a newer one is available. Only acts when installed Habitat is 2.x; skipped on 1.x (a warning is logged only when the property is set explicitly). | `true` or `false`                       | `true`                         |
 
 ### Obtaining `root_ca`
 1) **Self-Signed Environment**: Run the below command on the host where Chef 360 server is installed:
@@ -76,6 +85,12 @@ node_management_enroll 'Enroll Node' do
 end
 ```
       
+
+### Habitat origins, channels and air-gapped use
+- Habitat 1.6: `hab`, `hab-sup`, `hab-launcher`, `windows-service` come from origin `core`, channel `stable`.
+- Habitat 2.x: they come from origin `chef` (default channel `base`); `core/cacerts` stays in `core`. Downloading them from the public Builder requires `hab_auth_token`; it is used only for the CLI installs done by the cookbook (the agent is loaded with `--strategy none`, so the Supervisor itself never needs the token and it is never written to the systemd unit or Windows service config). Any other `hab_builder_url` (on-prem) is never sent the token.
+- The node-management agent (`chef-platform/node-management-agent`) is published to the `stable` channel only.
+- The `hab` binary itself is bootstrapped from the Chef 360 platform (`habdownload`), so no public-internet access is needed for that step. If `hab` is already installed the download is skipped. In air-gapped environments, point `hab_builder_url` at an on-prem Builder that hosts the packages.
 
 ### Generating Access Key and Secret Key
 

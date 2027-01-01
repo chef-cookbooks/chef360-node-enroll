@@ -1,0 +1,81 @@
+---
+# Dokken (Docker) config. Usage:
+#   KITCHEN_LOCAL_YAML=kitchen.dokken.yml kitchen test
+# Linux only. Windows/macOS are covered by ChefSpec.
+driver:
+  name: dokken
+  privileged: true # systemd is required for the Habitat Supervisor
+  platform: <%= ENV['DOKKEN_PLATFORM'] || '' %> # e.g. linux/amd64 to emulate x86_64 on Apple Silicon (needed for Chef 17.x images)
+  chef_version: <%= ENV['CHEF_VERSION'] || 'current' %>
+  env:
+    - CHEF_LICENSE=accept-no-persist
+    # Runtime-only: pass HAB_AUTH_TOKEN from the caller's environment (Habitat 2.x); never stored
+    - <%= ENV['HAB_AUTH_TOKEN'].to_s.empty? ? 'HAB_AUTH_TOKEN_UNSET=1' : "HAB_AUTH_TOKEN=#{ENV['HAB_AUTH_TOKEN']}" %>
+
+transport:
+  name: dokken
+
+provisioner:
+  name: dokken
+  policyfile_path: Policyfile.rb
+  chef_license: accept-no-persist
+
+  # Placeholder values only; real Chef 360 credentials are never stored here.
+  attributes:
+    enroll:
+      chef_platform_url: <%= ENV['CHEF360_URL'] || 'chef360.example.com' %>
+      api_port: '31000'
+      access_key: <%= ENV['CHEF360_ACCESS_KEY'] || 'placeholder' %>
+      secret_key: <%= ENV['CHEF360_SECRET_KEY'] || 'placeholder' %>
+      cohort_id: <%= ENV['CHEF360_COHORT_ID'] || '00000000-0000-0000-0000-000000000000' %>
+      hab_builder_url: https://bldr.habitat.sh
+      working_dir_path: /tmp
+
+verifier:
+  name: inspec
+
+platforms:
+  - name: ubuntu-22.04
+    driver:
+      image: dokken/ubuntu-22.04
+      pid_one_command: /bin/systemd
+  - name: ubuntu-24.04
+    driver:
+      image: dokken/ubuntu-24.04
+      pid_one_command: /bin/systemd
+  - name: ubuntu-26.04
+    driver:
+      image: dokken/ubuntu-26.04
+      pid_one_command: /bin/systemd
+  - name: almalinux-8
+    driver:
+      image: dokken/almalinux-8
+      pid_one_command: /usr/lib/systemd/systemd
+  - name: almalinux-9
+    driver:
+      image: dokken/almalinux-9
+      pid_one_command: /usr/lib/systemd/systemd
+  - name: almalinux-10
+    driver:
+      image: dokken/almalinux-10
+      pid_one_command: /usr/lib/systemd/systemd
+  - name: sles-15
+    driver:
+      image: dokken/sles-15
+      pid_one_command: /usr/lib/systemd/systemd
+  - name: sles-16
+    driver:
+      image: dokken/sles-16
+      pid_one_command: /usr/lib/systemd/systemd
+
+suites:
+  - name: default
+    named_run_list: partial
+    verifier:
+      inspec_tests:
+        - test/integration/default
+  - name: full
+    named_run_list: full
+    verifier:
+      inspec_tests:
+        - test/integration/full

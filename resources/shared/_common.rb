@@ -10,6 +10,13 @@ property :chef_tools_dir_path, String, default: '/etc/chef_platform/tools'
 property :upgrade_skills, [true, false], default: false
 property :root_ca, String, sensitive: true
 property :ssl_verify_mode, Symbol, equal_to: [:verify_peer, :verify_none], default: :verify_none
+# Optional properties added in 1.x (behavior-preserving defaults)
+# hab_auth_token: only exported (HAB_AUTH_TOKEN) to hab CLI installs against the public Builder
+# (https://bldr.habitat.sh); ignored for any other hab_builder_url; never given to the Supervisor.
+property :hab_auth_token, String, sensitive: true
+property :agent_origin, String, default: lazy { ENV['AGENT_BLDR_ORIGIN'] || 'chef-platform' }
+property :agent_channel, String, default: lazy { ENV['AGENT_BLDR_CHANNEL'] || 'stable' }
+property :upgrade_supervisor, [true, false], default: true
 
 action_class do
   include NodeManagementHelpers::Credentials
@@ -29,17 +36,15 @@ action_class do
     node.default['enroll']['enrolled'] = ::File.exist?(node_guid_file)
 
     if node['enroll']['enrolled']
-      node_uuid = shell_out("#{platform?('windows') ? 'type' : 'cat'} #{node_guid_file}").stdout.chomp
+      node_uuid = ::File.read(node_guid_file).chomp
       node.default['enroll']['node_id'] = node_uuid
     else
       Chef::Log.info('Node is not enrolled, enrolling...')
       if isNodeRegistered
         Chef::Log.info('Node is already registered')
         node_id, node_role_link_id, node_private_cert, node_public_cert = get_node_credentials
-        Chef::Log.info('Node ID: ' + node_id)
-        Chef::Log.info('Node Role Link ID: ' + node_role_link_id)
-        Chef::Log.info('Node Private Cert: ' + node_private_cert)
-        Chef::Log.info('Node Public Cert: ' + node_public_cert)
+        Chef::Log.debug('Node ID: ' + node_id)
+        Chef::Log.debug('Node Role Link ID: ' + node_role_link_id)
 
         # Store the local credentials in node attributes
         node.default['enroll']['node_id'] = node_id
@@ -49,11 +54,9 @@ action_class do
       else
         Chef::Log.info('Node is not registered.Obtaining node credentials...')
 
-        node_id, node_role_link_id, node_private_cert, node_public_cert = obtain_node_credentials(new_resource.ssl_verify_mode)
-        Chef::Log.info('Node ID: ' + node_id)
-        Chef::Log.info('Node Role Link ID: ' + node_role_link_id)
-        Chef::Log.info('Node Private Cert: ' + node_private_cert)
-        Chef::Log.info('Node Public Cert: ' + node_public_cert)
+        node_id, node_role_link_id, node_private_cert, node_public_cert = obtain_node_credentials(new_resource.ssl_verify_mode, new_resource.root_ca)
+        Chef::Log.debug('Node ID: ' + node_id)
+        Chef::Log.debug('Node Role Link ID: ' + node_role_link_id)
 
         # Store the local credentials in node attributes
         node.default['enroll']['node_id'] = node_id
@@ -81,7 +84,7 @@ action_class do
       end
     end
 
-    template "#{config_file}" do
+    template config_file.to_s do
       cookbook node['enroll']['cookbook_name']
       source service_template_source
       variables(
@@ -122,7 +125,7 @@ action_class do
     end
 
     if is_secure
-      file "#{local_ca_cert_path}" do
+      file local_ca_cert_path.to_s do
         content new_resource.root_ca
         action :create
       end
@@ -130,17 +133,17 @@ action_class do
       local_ca_cert_path = ''
     end
 
-    file "#{local_agent_key_path}" do
+    file local_agent_key_path.to_s do
       content node['enroll']['node_private_cert']
       action :create
     end
 
-    file "#{local_node_guid}" do
+    file local_node_guid.to_s do
       content node['enroll']['node_id']
       action :create
     end
 
-    template "#{local_user_toml}" do
+    template local_user_toml.to_s do
       cookbook node['enroll']['cookbook_name']
       source 'user.toml.erb'
       variables(
@@ -160,7 +163,7 @@ action_class do
 
     if new_resource.enroll_type == 'partial'
       if platform?('mac_os_x')
-        template "#{local_nodman_config}" do
+        template local_nodman_config.to_s do
           cookbook node['enroll']['cookbook_name']
           source config_template_source
           variables(
@@ -171,7 +174,7 @@ action_class do
             api_port: new_resource.api_port,
             data_dir: local_data_dir_loc,
             log_dir: local_log_dir_loc,
-            platform_credentials_path: "#{local_agent_key_path}",
+            platform_credentials_path: local_agent_key_path.to_s,
             insecure: !is_secure,
             ca_cert_path: local_ca_cert_path
           )
@@ -181,7 +184,7 @@ action_class do
           action :create
         end
       else
-        template "#{local_nodman_config}" do
+        template local_nodman_config.to_s do
           cookbook node['enroll']['cookbook_name']
           source config_template_source
           variables(
@@ -192,7 +195,7 @@ action_class do
             api_port: new_resource.api_port,
             data_dir: local_data_dir_loc,
             log_dir: local_log_dir_loc,
-            platform_credentials_path: "#{local_agent_key_path}",
+            platform_credentials_path: local_agent_key_path.to_s,
             insecure: !is_secure,
             ca_cert_path: local_ca_cert_path
           )
@@ -228,12 +231,111 @@ action_class do
     @nodman_config = "#{@config_dir_loc}/config.yaml"
   end
 
-  def install_toml
-    chef_gem 'toml' do
-      compile_time false
+  # ---- Habitat helpers (shared by Linux and Windows full enrollment) ----
+
+  # Runs the block with the process environment `hab` needs (habitat_package/habitat_service
+  # do not support the `environment` property) and restores the previous values afterwards.
+  # The token (hab_auth_token) is passed via HAB_AUTH_TOKEN, never on the hab command line, and
+  # ONLY when hab_builder_url is the public Builder (bldr.habitat.sh); on-prem/other builders never
+  # receive it. The Supervisor never gets the token. This relies on unified_mode: resources
+  # declared in the block converge immediately, inside the block.
+  def with_hab_env(&block)
+    if new_resource.hab_auth_token && !HabHelpers.public_builder?(new_resource.hab_builder_url)
+      Chef::Log.info('hab_auth_token is set but hab_builder_url is not the public Builder; the token is ignored')
+    end
+    HabHelpers.with_env(new_resource.hab_builder_url, new_resource.hab_auth_token, &block)
+  end
+
+  def hab_major
+    HabHelpers.installed_major
+  end
+
+  # Installs (or upgrades) a Habitat runtime package (hab-sup, hab-launcher,
+  # windows-service, cacerts) using the origin/channel valid for the installed hab.
+  # Returns the habitat_package resource.
+  def install_hab_runtime_pkg(pkg, pkg_action = :install)
+    major = hab_major
+    builder = new_resource.hab_builder_url
+    pkg_channel = HabHelpers.channel(pkg, major)
+    habitat_package HabHelpers.pkg_ident(pkg, major) do
+      bldr_url builder
+      channel pkg_channel
+      action pkg_action
+    end
+  end
+
+  # Action to use for hab-sup/hab-launcher: :upgrade only on hab >= 2 when allowed.
+  def supervisor_pkg_action
+    major = hab_major
+    if new_resource.upgrade_supervisor && !HabHelpers.upgrade_supported?(major)
+      msg = "upgrade_supervisor is true but installed hab major version is #{major.inspect}; Supervisor upgrade is only performed on Habitat 2.x+, skipping upgrade"
+      # Only warn when the user asked for it explicitly; the default (true) is silent on 1.x
+      new_resource.property_is_set?(:upgrade_supervisor) ? Chef::Log.warn(msg) : Chef::Log.debug(msg)
+    end
+    HabHelpers.supervisor_action(major, new_resource.upgrade_supervisor)
+  end
+
+  # Installs hab-sup and hab-launcher. Returns true if an already-present
+  # Supervisor/Launcher was upgraded (so the caller restarts the Supervisor).
+  def install_hab_supervisor_pkgs
+    pkg_action = supervisor_pkg_action
+    upgraded = false
+    %w(hab-sup hab-launcher).each do |pkg|
+      # Look in both origins: on a 1.6 -> 2.x migration the running Supervisor is from core/
+      # while the new one is installed from chef/, and it must still be restarted.
+      preinstalled = %w(core chef).any? { |o| HabHelpers.pkg_installed?(o, pkg) }
+      res = install_hab_runtime_pkg(pkg, pkg_action)
+      upgraded ||= preinstalled && res.updated_by_last_action?
+    end
+    upgraded
+  end
+
+  # Declared before the service so that service notifications can resolve it.
+  def declare_wait_for_hab_sup
+    ruby_block 'wait_till_hab_sup_is_up' do
+      block { HabHelpers.wait_for_sup(timeout: 300) }
+      action :nothing
+    end
+  end
+
+  def node_agent_ident
+    "#{new_resource.agent_origin}/#{node['enroll']['nodeman_pkg']}"
+  end
+
+  def install_node_agent_package
+    builder = new_resource.hab_builder_url
+    agent_chan_name = new_resource.agent_channel
+    # Install first (load does not reliably pick packages from non-stable channels)
+    habitat_package node_agent_ident do
+      bldr_url builder
+      channel agent_chan_name
       action :install
     end
-    require 'toml'
+  end
+
+  def load_node_agent_service
+    builder = new_resource.hab_builder_url
+    agent_chan_name = new_resource.agent_channel
+    ident = node_agent_ident
+    # The Supervisor reports bldr_url with a trailing slash; match it so habitat_service
+    # does not see a change (and re-run `hab svc load`) on every converge.
+    svc_builder = "#{builder.to_s.chomp('/')}/"
+    habitat_service ident do
+      bldr_url svc_builder
+      channel agent_chan_name
+      action :load
+    end
+
+    # `hab svc load` returns before the Supervisor registers the service; :start fails if
+    # it runs in that window ("No service named ... is loaded"), so wait until it is listed.
+    ruby_block "wait_till_#{ident}_is_loaded" do
+      block { HabHelpers.wait_for_svc_loaded(ident, timeout: 120) }
+      not_if { HabHelpers.svc_loaded?(ident) }
+    end
+
+    habitat_service ident do
+      action :start
+    end
   end
 
   def create_hab_cert
@@ -401,8 +503,8 @@ action_class do
 
     # Return the credentials in the same order as they're stored
     [credentials[:node_id],
-           credentials[:node_role_link_id],
-           credentials[:node_private_cert],
-           credentials[:node_public_cert]]
+     credentials[:node_role_link_id],
+     credentials[:node_private_cert],
+     credentials[:node_public_cert]]
   end
 end

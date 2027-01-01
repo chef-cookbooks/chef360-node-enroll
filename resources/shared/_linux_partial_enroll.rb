@@ -15,7 +15,7 @@ action_class do
     else
       service_vars[:exec_start] = "#{new_resource.chef_tools_dir_path}/#{node['enroll']['nodeman_pkg']}/#{node['enroll']['nodeman_pkg']} run #{config_file_path}"
     end
-    install_tool("#{node['enroll']['nodeman_pkg']}", true, node['enroll']['nodeman_pkg'], service_vars)
+    install_tool(node['enroll']['nodeman_pkg'].to_s, true, node['enroll']['nodeman_pkg'], service_vars)
   end
 
   def wait_till_data_skills_files_are_present
@@ -25,26 +25,9 @@ action_class do
     data_file_paths = [runner_data_file_path, gohai_data_file_path]
 
     data_file_paths.each do |data_file_path|
-      bash 'wait_for_runner_template_file' do
-        code <<-EOH
-          file_path="#{data_file_path}"
-          timeout=120
-          elapsed=0
-          interval=1
-
-          while [ ! -f "$file_path" ]; do
-            sleep $interval
-            elapsed=$((elapsed + interval))
-            if [ $elapsed -ge $timeout ]; then
-              echo "Timeout reached: $file_path not found within $timeout seconds."
-              exit 1
-            fi
-          done
-
-          echo "$file_path is present."
-          exit 0
-        EOH
-        action :run
+      ruby_block "wait_for_#{::File.basename(data_file_path)}_file" do
+        block { HabHelpers.wait_for_file(data_file_path, timeout: 120) }
+        not_if { ::File.exist?(data_file_path) }
       end
     end
   end
@@ -89,7 +72,7 @@ action_class do
       binary_path = "#{new_resource.chef_tools_dir_path}/#{node['enroll']['gohai_pkg']}/#{node['enroll']['gohai_pkg']}"
       binary_arguments = [
         'run',
-        "#{config_file_path}",
+        config_file_path.to_s,
       ]
       service_vars[:binary_path] = binary_path
       service_vars[:binary_arguments] = binary_arguments
@@ -162,24 +145,36 @@ action_class do
                     else
                       tool_name
                     end
-    bash 'extract_package' do
-      code <<-EOH
-      tar -xvzf "#{new_resource.chef_tools_dir_path}/#{tool_name}/#{file_name}" -C "#{new_resource.chef_tools_dir_path}/#{new_tool_name}"
-      if [ -f "#{new_resource.chef_tools_dir_path}/#{new_tool_name}/chef-node-management-agent" ]; then
-        mv "#{new_resource.chef_tools_dir_path}/#{new_tool_name}/chef-node-management-agent" "#{new_resource.chef_tools_dir_path}/#{new_tool_name}/#{node['enroll']['nodeman_pkg']}"
-      fi
-      if [ -d "#{new_resource.chef_tools_dir_path}/chef-node-management-agent" ]; then
-        rm -rf "#{new_resource.chef_tools_dir_path}/chef-node-management-agent"
-      fi
+    tools_dir = new_resource.chef_tools_dir_path
+    tool_dir = "#{tools_dir}/#{new_tool_name}"
+    nodeman_pkg = node['enroll']['nodeman_pkg']
+    archive_path = "#{tools_dir}/#{tool_name}/#{file_name}"
 
-      # Set permissions if OS is macOS
-      if [ "$(uname)" == "Darwin" ]; then
-        chown root:wheel "#{new_resource.chef_tools_dir_path}/#{new_tool_name}/#{new_tool_name}"
-        chmod 755 "#{new_resource.chef_tools_dir_path}/#{new_tool_name}/#{new_tool_name}"
-      fi
-      EOH
-      action :run
-      only_if { ::File.exist?("#{new_resource.chef_tools_dir_path}/#{new_tool_name}/#{file_name}") }
+    archive_file "extract_package_#{tool_name}" do
+      path archive_path
+      destination tool_dir
+      overwrite true
+      action :extract
+      only_if { ::File.exist?("#{tool_dir}/#{file_name}") }
+    end
+
+    ruby_block "rename_agent_binary_#{tool_name}" do
+      block { ::FileUtils.mv("#{tool_dir}/chef-node-management-agent", "#{tool_dir}/#{nodeman_pkg}", force: true) }
+      only_if { ::File.exist?("#{tool_dir}/chef-node-management-agent") }
+    end
+
+    directory "#{tools_dir}/chef-node-management-agent" do
+      recursive true
+      action :delete
+      only_if { ::File.exist?("#{tool_dir}/#{file_name}") }
+    end
+
+    # Set permissions if OS is macOS
+    file "#{tool_dir}/#{new_tool_name}" do
+      owner 'root'
+      group 'wheel'
+      mode '0755'
+      only_if { platform?('mac_os_x') && ::File.exist?("#{tool_dir}/#{new_tool_name}") }
     end
 
     file "#{new_resource.chef_tools_dir_path}/#{new_tool_name}/#{file_name}" do
@@ -254,9 +249,11 @@ action_class do
       action :create
     end
 
+    # Kept as `execute`: the launchd resource uses `launchctl load` semantics and requires the plist
+    # label to match the resource name, which would change behavior for existing installs.
     execute "load_#{service_name}" do
       command "launchctl bootstrap system #{plist_path}"
-      not_if { `launchctl list | grep #{service_name}`.include?(service_name) }
+      not_if { shell_out('launchctl', 'list').stdout.include?(service_name) }
     end
   end
 

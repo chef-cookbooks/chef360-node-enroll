@@ -1,16 +1,30 @@
-# Chef InSpec test for recipe chef360-node-enroll::default
+# frozen_string_literal: true
 
-# The Chef InSpec reference, with examples and extensive documentation, can be
-# found at https://docs.chef.io/inspec/resources/
+# InSpec checks for the `default` suite (partial enrollment, test::default).
+# Partial enrollment installs the node-management agent under chef_tools_dir_path without Habitat.
 
-unless os.windows?
-  # This is an example test, replace with your own test.
-  describe user('root'), :skip do
+tools_dir = '/etc/chef_platform/tools/node-management-agent'
+
+if os.windows?
+  describe 'partial enrollment on Windows' do
+    skip 'Windows is covered by ChefSpec'
+  end
+else
+  describe file("#{tools_dir}/data/node_guid") do
+    it { should exist }
+    its('content') { should match(/\S/) }
+  end
+
+  describe file("#{tools_dir}/config/config.yaml") do
+    it { should exist }
+    its('content') { should match(/\S/) }
+  end
+
+  describe file("#{tools_dir}/config/user.toml") do
     it { should exist }
   end
-end
 
-# This is an example test, replace it with your own test.
-describe port(80), :skip do
-  it { should_not be_listening }
+  describe file("#{tools_dir}/data/node-management-agent-key.pem") do
+    it { should exist }
+  end
 end

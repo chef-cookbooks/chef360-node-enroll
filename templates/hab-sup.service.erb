@@ -5,8 +5,8 @@ Description=Habitat Supervisor
 ExecStartPre=/bin/bash -c "/bin/systemctl set-environment SSL_CERT_FILE=<%= @ssl_cert_file %>"
 Environment="HAB_BLDR_URL=<%=@hab_builder_url%>"
 Type=simple
-ExecStart=/bin/hab sup run
-ExecStop=/bin/hab sup term
+ExecStart=<%= @hab_bin || '/bin/hab' %> sup run
+ExecStop=<%= @hab_bin || '/bin/hab' %> sup term
 KillMode=process
 LimitNOFILE=65535
 

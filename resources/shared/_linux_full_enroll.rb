@@ -1,128 +1,123 @@
 action_class do
   def install_hab_full
+    HabHelpers.reset_installed_major!
     download_and_extract_hab_package
     install_and_configure_hab
   end
 
   def install_node_mgmt_full
-    bash 'nodeman-installation' do
-      code <<-EOH
-      set -euo pipefail
+    with_hab_env do
+      install_node_agent_package
 
-      AGENT_BLDR_ORIGIN=${AGENT_BLDR_ORIGIN:="chef-platform"}
-      AGENT_BLDR_CHANNEL=${AGENT_BLDR_CHANNEL:="stable"}
-      NODE_AGENT_PKG="#{node['enroll']['nodeman_pkg']}"
-      export HAB_BLDR_URL=#{new_resource.hab_builder_url}
+      manage_nodeman_config_file
 
-      # Install the node agent first (load is somehow not picking from non stable channel)
-      sudo -E hab pkg install "${AGENT_BLDR_ORIGIN}/${NODE_AGENT_PKG}" --channel "${AGENT_BLDR_CHANNEL}"
-      EOH
-      action :run
-      not_if "hab pkg list --all | grep \"chef-platform/#{node['enroll']['nodeman_pkg']}\""
-    end
-
-    manage_nodeman_config_file
-
-    bash 'load_nodman_svc' do
-      code <<-EOH
-      export HAB_BLDR_URL=#{new_resource.hab_builder_url}
-      hab svc load chef-platform/#{node['enroll']['nodeman_pkg']} --force
-      hab svc start chef-platform/#{node['enroll']['nodeman_pkg']}
-      EOH
-      action :run
-      not_if "hab svc status chef-platform/#{node['enroll']['nodeman_pkg']} | awk \'NR==2 {print $4}\' | grep \"up\""
+      load_node_agent_service
     end
   end
 
   def download_and_extract_hab_package
-    hab_package_tgz = 'hab-download-linux.tar.gz'
+    # hab is already installed (any version): do not download/replace it
+    return if HabHelpers.hab_bin
 
-    directory new_resource.working_dir_path do
+    hab_package_tgz = 'hab-download-linux.tar.gz'
+    work_dir = new_resource.working_dir_path
+
+    directory work_dir do
       recursive true
     end
 
-    remote_file "#{new_resource.working_dir_path}/#{hab_package_tgz}" do
+    remote_file "#{work_dir}/#{hab_package_tgz}" do
       source "#{new_resource.chef_platform_url}:#{new_resource.api_port}/node/enrollment/v1/static/habdownload/#{hab_package_tgz}"
       ssl_verify_mode new_resource.ssl_verify_mode
       action :create
     end
 
-    directory "#{new_resource.working_dir_path}/hab_package"
+    directory "#{work_dir}/hab_package"
 
-    bash 'extract_hab' do
-      code <<-EOH
-        tar -xvf #{new_resource.working_dir_path}/#{hab_package_tgz} -C #{new_resource.working_dir_path}
-      EOH
-      action :run
-      not_if { ::File.exist?("#{new_resource.working_dir_path}/hab-x86_64-linux.tar.gz") }
+    archive_file 'extract_hab' do
+      path "#{work_dir}/#{hab_package_tgz}"
+      destination work_dir
+      overwrite true
+      action :extract
+      not_if { ::File.exist?("#{work_dir}/hab-x86_64-linux.tar.gz") }
     end
 
-    bash 'extract_hab_bin' do
-      code <<-EOH
-        tar -xvzf #{new_resource.working_dir_path}/hab-x86_64-linux.tar.gz -C #{new_resource.working_dir_path}/hab_package --strip-component 1
-      EOH
-      action :run
-      not_if { ::File.exist?("#{new_resource.working_dir_path}/hab_package/hab") }
+    archive_file 'extract_hab_bin' do
+      path "#{work_dir}/hab-x86_64-linux.tar.gz"
+      destination "#{work_dir}/hab_package"
+      # No strip_components: that archive_file property is missing on Chef 17.3; the binary is
+      # located with hab_extracted_bin instead (tarball nests it in a hab-<version>-... directory)
+      overwrite true
+      action :extract
+      not_if { hab_extracted_bin(work_dir) }
     end
+  end
+
+  # Path of the extracted hab binary (nested or flat layout), or nil
+  def hab_extracted_bin(work_dir)
+    Dir.glob("#{work_dir}/hab_package/{,*/}hab").find { |f| ::File.file?(f) }
   end
 
   def install_and_configure_hab
     create_hab_cert
 
-    bash 'copy_hab_to_usr_bin' do
-      code <<-EOH
-        install -v #{new_resource.working_dir_path}/hab_package/hab /usr/bin/hab
-      EOH
-      action :run
-      not_if { ::File.exist?('/usr/bin/hab') }
+    work_dir = new_resource.working_dir_path
+    remote_file '/usr/bin/hab' do
+      source lazy { "file://#{hab_extracted_bin(work_dir)}" }
+      mode '0755'
+      action :create_if_missing
+      only_if { hab_extracted_bin(work_dir) }
     end
 
-    bash 'install_core_cacerts' do
-      code <<-EOH
-        export HAB_BLDR_URL=#{new_resource.hab_builder_url}
-        export HAB_LICENSE=accept
-        export HAB_NONINTERACTIVE=true
-        hab pkg install core/cacerts
-      EOH
-      action :run
-      not_if 'hab pkg path core/cacerts'
+    sup_upgraded = false
+    with_hab_env do
+      install_hab_runtime_pkg('cacerts')
+      sup_upgraded = install_hab_supervisor_pkgs
     end
 
-    bash 'install_core_hab_sup' do
-      code <<-EOH
-        export HAB_BLDR_URL=#{new_resource.hab_builder_url}
-        export HAB_LICENSE=accept
-        export HAB_NONINTERACTIVE=true
-        hab pkg install core/hab-sup
-      EOH
-      action :run
-      not_if 'hab pkg path core/hab-sup'
+    # Kept as shell-out: `hab pkg path` is the authoritative resolver for the latest installed cacerts
+    ca_cert_pkg_path = shell_out(HabHelpers.hab_bin || 'hab', 'pkg', 'path', 'core/cacerts').stdout
+    ssl_cert_file = "#{ca_cert_pkg_path.chomp}/ssl/cert.pem"
+    unit_path = '/etc/systemd/system/hab-sup.service'
+    unit_existed = ::File.exist?(unit_path)
+
+    execute 'hab-sup-systemd-daemon-reload' do
+      command 'systemctl daemon-reload'
+      action :nothing
     end
 
-    ca_cert_pkg_path = shell_out('hab pkg path core/cacerts').stdout
-    ssl_cert_file = "#{ca_cert_pkg_path.chop}/ssl/cert.pem"
-
-    template '/etc/systemd/system/hab-sup.service' do
+    unit = template unit_path do
       cookbook node['enroll']['cookbook_name']
       source 'hab-sup.service.erb'
       variables(
         ssl_cert_file: lazy { ssl_cert_file },
-        hab_builder_url: new_resource.hab_builder_url
+        hab_builder_url: new_resource.hab_builder_url,
+        hab_bin: HabHelpers.unit_hab_bin
       )
+      notifies :run, 'execute[hab-sup-systemd-daemon-reload]', :immediately
     end
 
+    declare_wait_for_hab_sup
+
+    # Enable and start are separate resources: Chef fires :immediately notifications after
+    # each action of a multi-action resource, which would run the wait before the start.
     service 'hab-sup' do
-      action [:enable, :start]
-      notifies :run, 'bash[wait_till_hab_sup_is_up]', :immediately
+      action :enable
     end
 
-    bash 'wait_till_hab_sup_is_up' do
-      code <<-EOH
-        until sudo hab svc status > /dev/null 2>&1; do
-          sleep 1
-        done
-      EOH
-      action :nothing
+    service 'start_hab_sup' do
+      service_name 'hab-sup'
+      action :start
+      notifies :run, 'ruby_block[wait_till_hab_sup_is_up]', :immediately
+    end
+
+    # Restart a pre-existing Supervisor when its unit changed or it was upgraded
+    return unless unit_existed && (sup_upgraded || unit.updated_by_last_action?)
+
+    service 'restart_hab_sup' do
+      service_name 'hab-sup'
+      action :restart
+      notifies :run, 'ruby_block[wait_till_hab_sup_is_up]', :immediately
     end
   end
 end

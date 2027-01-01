@@ -1,6 +1,6 @@
 action_class do
   def download_tool_packages
-    directory "#{new_resource.working_dir_path}" do
+    directory new_resource.working_dir_path.to_s do
       recursive true
     end
 
@@ -73,7 +73,7 @@ action_class do
       action :create
     end
 
-    latest_version = shell_out("cat #{latest_version_file_path}").stdout.chomp
+    latest_version = ::File.exist?(latest_version_file_path) ? ::File.read(latest_version_file_path).chomp : ''
 
     file latest_version_file_path do
       action :delete
@@ -89,7 +89,7 @@ action_class do
     if platform?('windows')
       current_version_file_path = "#{tool_dir_path}\\current_version"
     end
-    shell_out("cat #{current_version_file_path}").stdout.chomp
+    ::File.exist?(current_version_file_path) ? ::File.read(current_version_file_path).chomp : ''
   end
 
   def get_new_tool_name(tool_name)
@@ -117,7 +117,7 @@ action_class do
                  'darwin-arm64'
                elsif os == 'GNU/Linux' && (machine == 'x86_64' || machine == 'i386')
                  'linux-amd64'
-               elsif os == 'GNU/Linux' && machine == 'arm64'
+               elsif os == 'GNU/Linux' && %w(arm64 aarch64).include?(machine)
                  'linux-arm64'
                elsif os == 'Windows' && machine == 'x86_64'
                  'windows-386'

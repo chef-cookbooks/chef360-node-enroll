@@ -12,3 +12,5 @@ bin/*
 Policyfile.lock.json
 
 .DS_Store
+
+Gemfile.lock
